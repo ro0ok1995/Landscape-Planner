@@ -6,6 +6,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -109,8 +110,8 @@ private fun PlannerScreen() {
         Text("اسحب العناصر بإصبعك. اضغط على عنصر لتحديده.", style = MaterialTheme.typography.bodySmall, color = Color.DarkGray)
         Box(Modifier.weight(1f).fillMaxWidth().background(Color.White)) {
             Canvas(Modifier.fillMaxSize()
-                .pointerInput(landW, landH, items.toList()) {
-                    androidx.compose.foundation.gestures.detectTapGestures { pos ->
+                .pointerInput(landW, landH) {
+                    detectTapGestures { pos ->
                         val scale = min(size.width / landW, size.height / landH)
                         val ox = (size.width - landW * scale) / 2f
                         val oy = (size.height - landH * scale) / 2f
@@ -121,7 +122,7 @@ private fun PlannerScreen() {
                         }?.id
                     }
                 }
-                .pointerInput(landW, landH, items.toList()) {
+                .pointerInput(landW, landH) {
                 detectDragGestures(
                     onDragStart = { pos ->
                         val scale = min(size.width / landW, size.height / landH)
