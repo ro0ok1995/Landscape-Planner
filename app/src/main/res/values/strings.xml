@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">Starter App</string>
+    <string name="starter_badge_content_description">Starter App emblem</string>
+    <string name="starter_title">Starter App</string>
+    <string name="starter_subtitle">Empty Jetpack Compose project configured with Material 3 and Gradle.</string>
+    <string name="starter_package_label">Package</string>
+    <string name="starter_gradle_label">Gradle Setup</string>
+    <string name="starter_gradle_value">Kotlin DSL · Compose BOM · Material 3</string>
+</resources>

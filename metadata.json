@@ -1,0 +1,6 @@
+{
+  "name": "Starter App",
+  "description": "A clean empty Android app project with Jetpack Compose, Material 3, and Gradle configuration.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

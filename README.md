@@ -1,11 +1,35 @@
-<div align="center">
+# Land Planner Lite (Android)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+نسخة أولية بسيطة لتخطيط قطعة أرض ثنائية الأبعاد.
 
-  <h1>Built with AI Studio</h2>
+## الوظائف الحالية
+- تحديد عرض وطول الأرض بالمتر.
+- إضافة عناصر مستطيلة بإدخال الاسم والعرض والطول.
+- تحديد العناصر بالسحب وتحريكها داخل حدود الأرض.
+- تعديل أبعاد العنصر المحدد.
+- نسخ العناصر وحذفها.
+- حفظ محلي للتصميم على الجهاز.
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+## البناء
+- Android Studio / Google AI Studio project import.
+- JDK 17
+- Android SDK 35
+- Gradle 8.9
+- Android Gradle Plugin 8.7.3
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+من Android Studio افتح مجلد المشروع ثم Sync Gradle وشغّل `app`.
 
-</div>
+## GitHub Actions
+الملف `.github/workflows/android.yml` يثبت Gradle 8.9 ويبني APK Debug تلقائياً عند push أو تشغيل workflow يدوياً. لا يحتاج ملف Gradle Wrapper JAR لأن GitHub Actions يثبت Gradle مباشرة.
+
+## ملاحظات النسخة
+هذه نسخة MVP وليست CAD احترافياً. العناصر حالياً مستطيلات فقط، ولا يوجد تدوير أو رسم مضلعات أو تصدير PDF بعد. الحفظ محلي داخل التطبيق.
+
+## قوالب خيام BLUE
+أضيفت قائمة **قوالب BLUE** إلى شاشة التخطيط، وتحتوي على:
+- BLUE - Standard: أبعاد افتراضية 4.35 × 5.70 متر.
+- BLUE - Winterization: أبعاد افتراضية 5.70 × 7.55 متر.
+
+اختر القالب لإضافته إلى الأرض، ثم استخدم زر **تعديل** لتغيير الاسم أو العرض أو الطول. القالب يضاف كعنصر مستقل داخل المخطط، وتُحفظ بياناته مع التصميم المحلي. الشكل المرسوم تمثيل تخطيطي مبسط للبصمة من الأعلى وليس رسماً هندسياً تنفيذياً أو مخطط تثبيت.
+
+ملاحظة: لا يحتوي المشروع على Gradle Wrapper كامل؛ GitHub Actions يثبت Gradle 8.9 ويشغّل `gradle assembleDebug` مباشرة.
