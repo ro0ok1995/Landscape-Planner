@@ -5,12 +5,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -18,25 +23,311 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.sin
+
+private fun formatMeters(value: Float): String = String.format(Locale.US, "%.2f", value)
+
+private fun String.parseDecimal(): Float? = replace(',', '.').trim().toFloatOrNull()
+
+private const val PREFS_NAME = "land_planner"
+private const val KEY_LAND_W = "landW"
+private const val KEY_LAND_H = "landH"
+private const val KEY_ITEMS = "items"
+private const val KEY_SAVED_SHAPES = "saved_shapes"
+
+private const val SHAPE_RECT = "RECT"
+private const val SHAPE_BLUE_STANDARD = "BLUE"
+private const val SHAPE_BLUE_WINTER = "BLUE_WINTER"
+
+// Preserved existing approximate geodesic dome top-view footprint polygon.
+private val BLUE_DOME_POLYGON = listOf(
+    0.18f to 0f,
+    0.82f to 0f,
+    1f to 0.22f,
+    1f to 0.78f,
+    0.82f to 1f,
+    0.18f to 1f,
+    0f to 0.78f,
+    0f to 0.22f
+)
+
+private data class SavedShapeTemplate(
+    val id: String,
+    val name: String,
+    val width: Float,
+    val length: Float,
+    val tentHeight: Float = 0f,
+    val color: Long = 0xFFD8B98D,
+    val shapeType: String = SHAPE_RECT,
+    val isBuiltIn: Boolean = false
+)
+
+// Single source of truth for the two existing BLUE dome tent templates.
+private val BUILT_IN_BLUE_TEMPLATES = listOf(
+    SavedShapeTemplate(
+        id = "blue_standard",
+        name = "BLUE Standard",
+        width = 4.35f,
+        length = 5.70f,
+        tentHeight = 2.50f,
+        color = 0xFFD8B98D,
+        shapeType = SHAPE_BLUE_STANDARD,
+        isBuiltIn = true
+    ),
+    SavedShapeTemplate(
+        id = "blue_winterization",
+        name = "BLUE Winterization",
+        width = 5.70f,
+        length = 7.55f,
+        tentHeight = 2.50f,
+        color = 0xFFC7DCE5,
+        shapeType = SHAPE_BLUE_WINTER,
+        isBuiltIn = true
+    )
+)
 
 private data class PlanItem(
     val id: Long,
     val name: String,
     val width: Float,
-    val height: Float,
+    val height: Float, // 2D footprint length in meters (kept as "height" for legacy JSON compatibility)
     val x: Float,
     val y: Float,
     val color: Long = 0xFFD8B98D,
-    val shapeType: String = "RECT"
+    val shapeType: String = SHAPE_RECT,
+    val rotation: Float = 0f,
+    val tentHeight: Float = 0f, // Vertical structure height in meters, separate from footprint
+    val sourceTemplateId: String = ""
 )
+
+private fun normalizeAngle(degrees: Float): Float {
+    val mod = degrees % 360f
+    return if (mod < 0f) mod + 360f else mod
+}
+
+private fun isBlueDome(shapeType: String): Boolean =
+    shapeType == SHAPE_BLUE_STANDARD || shapeType == SHAPE_BLUE_WINTER
+
+private fun nextItemId(items: List<PlanItem>): Long {
+    val maxExisting = items.maxOfOrNull { it.id } ?: 0L
+    return maxOf(System.currentTimeMillis(), maxExisting + 1L)
+}
+
+private fun rotatedExtents(width: Float, length: Float, rotationDeg: Float): Pair<Float, Float> {
+    val rad = rotationDeg * PI / 180.0
+    val c = abs(cos(rad)).toFloat()
+    val s = abs(sin(rad)).toFloat()
+    return (width * c + length * s) to (width * s + length * c)
+}
+
+private fun clampPositionToLand(
+    x: Float,
+    y: Float,
+    width: Float,
+    length: Float,
+    rotationDeg: Float,
+    landW: Float,
+    landH: Float
+): Pair<Float, Float> {
+    val norm = normalizeAngle(rotationDeg)
+    if (norm == 0f) {
+        return x.coerceIn(0f, (landW - width).coerceAtLeast(0f)) to
+            y.coerceIn(0f, (landH - length).coerceAtLeast(0f))
+    }
+    val (extW, extH) = rotatedExtents(width, length, norm)
+    val cx = x + width / 2f
+    val cy = y + length / 2f
+    val minCx = extW / 2f
+    val maxCx = landW - extW / 2f
+    val minCy = extH / 2f
+    val maxCy = landH - extH / 2f
+    val clampedCx = if (minCx <= maxCx) cx.coerceIn(minCx, maxCx) else landW / 2f
+    val clampedCy = if (minCy <= maxCy) cy.coerceIn(minCy, maxCy) else landH / 2f
+    return (clampedCx - width / 2f) to (clampedCy - length / 2f)
+}
+
+private fun pointInPolygon(px: Float, py: Float, polygon: List<Pair<Float, Float>>): Boolean {
+    var inside = false
+    var j = polygon.lastIndex
+    for (i in polygon.indices) {
+        val (xi, yi) = polygon[i]
+        val (xj, yj) = polygon[j]
+        val intersects = ((yi > py) != (yj > py)) &&
+            (px < (xj - xi) * (py - yi) / ((yj - yi).takeIf { it != 0f } ?: 1e-6f) + xi)
+        if (intersects) inside = !inside
+        j = i
+    }
+    return inside
+}
+
+private fun hitTestItem(pos: Offset, item: PlanItem, ox: Float, oy: Float, scale: Float): Boolean {
+    val w = item.width * scale
+    val h = item.height * scale
+    val cx = ox + (item.x + item.width / 2f) * scale
+    val cy = oy + (item.y + item.height / 2f) * scale
+    val dx = pos.x - cx
+    val dy = pos.y - cy
+    val rad = -normalizeAngle(item.rotation) * PI / 180.0
+    val localX = (dx * cos(rad) - dy * sin(rad)).toFloat() + w / 2f
+    val localY = (dx * sin(rad) + dy * cos(rad)).toFloat() + h / 2f
+    if (localX !in 0f..w || localY !in 0f..h) return false
+    return if (isBlueDome(item.shapeType)) {
+        val scaledPoly = BLUE_DOME_POLYGON.map { (it.first * w) to (it.second * h) }
+        pointInPolygon(localX, localY, scaledPoly)
+    } else {
+        true
+    }
+}
+
+private fun DrawScope.drawPlanShape(
+    left: Float,
+    top: Float,
+    w: Float,
+    h: Float,
+    colorLong: Long,
+    shapeType: String,
+    rotationDeg: Float,
+    isSelected: Boolean
+) {
+    val fill = Color(colorLong)
+    val strokeColor = if (isSelected) Color(0xFF1565C0) else Color(0xFF6D6255)
+    val strokeWidth = if (isSelected) 4f else 2f
+    val center = Offset(left + w / 2f, top + h / 2f)
+
+    withTransform({
+        rotate(degrees = normalizeAngle(rotationDeg), pivot = center)
+    }) {
+        if (isBlueDome(shapeType)) {
+            val outline = Path().apply {
+                BLUE_DOME_POLYGON.forEachIndexed { index, pt ->
+                    val point = Offset(left + pt.first * w, top + pt.second * h)
+                    if (index == 0) moveTo(point.x, point.y) else lineTo(point.x, point.y)
+                }
+                close()
+            }
+            drawPath(outline, fill)
+            drawPath(outline, strokeColor, style = Stroke(strokeWidth))
+            drawLine(
+                Color(0xFF6D6255),
+                Offset(left + w * 0.5f, top),
+                Offset(left + w * 0.5f, top + h),
+                1.5f
+            )
+            drawLine(
+                Color(0xFF6D6255),
+                Offset(left, top + h * 0.5f),
+                Offset(left + w, top + h * 0.5f),
+                1.5f
+            )
+        } else {
+            drawRect(fill, Offset(left, top), Size(w, h))
+            drawRect(strokeColor, Offset(left, top), Size(w, h), style = Stroke(strokeWidth))
+        }
+    }
+}
+
+private fun loadItemsFromJson(raw: String?): List<PlanItem> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    PlanItem(
+                        id = o.getLong("id"),
+                        name = o.getString("name"),
+                        width = o.getDouble("width").toFloat(),
+                        height = o.getDouble("height").toFloat(),
+                        x = o.getDouble("x").toFloat(),
+                        y = o.getDouble("y").toFloat(),
+                        color = o.optLong("color", 0xFFD8B98D),
+                        shapeType = o.optString("shapeType", SHAPE_RECT),
+                        rotation = normalizeAngle(o.optDouble("rotation", 0.0).toFloat()),
+                        tentHeight = o.optDouble("tentHeight", 0.0).toFloat(),
+                        sourceTemplateId = o.optString("sourceTemplateId", "")
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun itemsToJson(items: List<PlanItem>): String {
+    val arr = JSONArray()
+    items.forEach { p ->
+        arr.put(JSONObject().apply {
+            put("id", p.id)
+            put("name", p.name)
+            put("width", p.width)
+            put("height", p.height)
+            put("x", p.x)
+            put("y", p.y)
+            put("color", p.color)
+            put("shapeType", p.shapeType)
+            put("rotation", normalizeAngle(p.rotation))
+            put("tentHeight", p.tentHeight)
+            put("sourceTemplateId", p.sourceTemplateId)
+        })
+    }
+    return arr.toString()
+}
+
+private fun loadCustomTemplates(raw: String?): List<SavedShapeTemplate> {
+    if (raw.isNullOrBlank()) return emptyList()
+    return runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    SavedShapeTemplate(
+                        id = o.getString("id"),
+                        name = o.getString("name"),
+                        width = o.getDouble("width").toFloat(),
+                        length = o.getDouble("length").toFloat(),
+                        tentHeight = o.optDouble("tentHeight", 0.0).toFloat(),
+                        color = o.optLong("color", 0xFFD8B98D),
+                        shapeType = o.optString("shapeType", SHAPE_RECT),
+                        isBuiltIn = false
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+private fun customTemplatesToJson(templates: List<SavedShapeTemplate>): String {
+    val arr = JSONArray()
+    templates.filterNot { it.isBuiltIn }.forEach { t ->
+        arr.put(JSONObject().apply {
+            put("id", t.id)
+            put("name", t.name)
+            put("width", t.width)
+            put("length", t.length)
+            put("tentHeight", t.tentHeight)
+            put("color", t.color)
+            put("shapeType", t.shapeType)
+        })
+    }
+    return arr.toString()
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,53 +336,106 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun PlannerScreen() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val prefs = remember { context.getSharedPreferences("land_planner", 0) }
-    var landW by remember { mutableFloatStateOf(prefs.getFloat("landW", 10f)) }
-    var landH by remember { mutableFloatStateOf(prefs.getFloat("landH", 15f)) }
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(PREFS_NAME, 0) }
+    var landW by remember { mutableFloatStateOf(prefs.getFloat(KEY_LAND_W, 10f)) }
+    var landH by remember { mutableFloatStateOf(prefs.getFloat(KEY_LAND_H, 15f)) }
     val items = remember { mutableStateListOf<PlanItem>() }
+    val customTemplates = remember { mutableStateListOf<SavedShapeTemplate>() }
     var selectedId by remember { mutableStateOf<Long?>(null) }
     var dialog by remember { mutableStateOf("") }
+    var showSavedShapes by remember { mutableStateOf(false) }
+    var savedShapesError by remember { mutableStateOf("") }
+
     var name by remember { mutableStateOf("") }
     var itemW by remember { mutableStateOf("2") }
     var itemH by remember { mutableStateOf("2") }
+    var itemX by remember { mutableStateOf("0") }
+    var itemY by remember { mutableStateOf("0") }
+    var itemRot by remember { mutableStateOf("0") }
+    var itemAspectRatio by remember { mutableFloatStateOf(1f) }
+    var lockRatio by remember { mutableStateOf(true) }
+
     var editLandW by remember { mutableStateOf(landW.toString()) }
     var editLandH by remember { mutableStateOf(landH.toString()) }
     var status by remember { mutableStateOf("جاهز") }
-    var showTemplates by remember { mutableStateOf(false) }
+
+    val savedLibrary by remember {
+        derivedStateOf { BUILT_IN_BLUE_TEMPLATES + customTemplates }
+    }
 
     fun savePlan() {
-        val arr = JSONArray()
-        items.forEach { p ->
-            arr.put(JSONObject().apply {
-                put("id", p.id); put("name", p.name); put("width", p.width); put("height", p.height)
-                put("x", p.x); put("y", p.y); put("color", p.color); put("shapeType", p.shapeType)
-            })
-        }
-        prefs.edit().putFloat("landW", landW).putFloat("landH", landH)
-            .putString("items", arr.toString()).apply()
+        prefs.edit()
+            .putFloat(KEY_LAND_W, landW)
+            .putFloat(KEY_LAND_H, landH)
+            .putString(KEY_ITEMS, itemsToJson(items))
+            .apply()
         status = "تم حفظ التصميم"
     }
 
-    LaunchedEffect(Unit) {
-        val raw = prefs.getString("items", null)
-        if (raw != null) runCatching {
-            val arr = JSONArray(raw)
-            for (i in 0 until arr.length()) {
-                val o = arr.getJSONObject(i)
-                items.add(PlanItem(o.getLong("id"), o.getString("name"), o.getDouble("width").toFloat(),
-                    o.getDouble("height").toFloat(), o.getDouble("x").toFloat(), o.getDouble("y").toFloat(),
-                    o.optLong("color", 0xFFD8B98D), o.optString("shapeType", "RECT")))
-            }
+    fun saveCustomTemplates() {
+        prefs.edit().putString(KEY_SAVED_SHAPES, customTemplatesToJson(customTemplates)).apply()
+    }
+
+    fun placeTemplate(template: SavedShapeTemplate) {
+        if (template.width > landW || template.length > landH) {
+            val msg = "أبعاد الأرض أصغر من ${template.name}؛ كبّر الأرض أولاً"
+            savedShapesError = msg
+            status = msg
+            return
         }
+        savedShapesError = ""
+        val existingCount = items.count { it.sourceTemplateId == template.id }
+        val maxX = (landW - template.width).coerceAtLeast(0f)
+        val maxY = (landH - template.length).coerceAtLeast(0f)
+        val offsetStep = existingCount * 0.6f
+        val startX = if (maxX > 0f) offsetStep % (maxX + 0.01f) else 0f
+        val startY = if (maxY > 0f) offsetStep % (maxY + 0.01f) else 0f
+        val (px, py) = clampPositionToLand(
+            startX, startY, template.width, template.length, 0f, landW, landH
+        )
+        val newItem = PlanItem(
+            id = nextItemId(items),
+            name = template.name,
+            width = template.width,
+            height = template.length,
+            x = px,
+            y = py,
+            color = template.color,
+            shapeType = template.shapeType,
+            rotation = 0f,
+            tentHeight = template.tentHeight,
+            sourceTemplateId = template.id
+        )
+        items.add(newItem)
+        selectedId = newItem.id
+        showSavedShapes = false
+        status = "تمت إضافة ${template.name} إلى مساحة العمل"
+    }
+
+    LaunchedEffect(Unit) {
+        items.addAll(loadItemsFromJson(prefs.getString(KEY_ITEMS, null)))
+        customTemplates.addAll(loadCustomTemplates(prefs.getString(KEY_SAVED_SHAPES, null)))
     }
 
     val selected = items.firstOrNull { it.id == selectedId }
 
-    Column(Modifier.fillMaxSize().background(Color(0xFFF5F5F5)).padding(12.dp)) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+    Column(
+        Modifier
+            .fillMaxSize()
+            .background(Color(0xFFF5F5F5))
+            .statusBarsPadding()
+            .navigationBarsPadding()
+            .padding(12.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Column {
                 Text("مخطط الأرض", style = MaterialTheme.typography.headlineSmall)
                 Text("Land Planner Lite · 2D", style = MaterialTheme.typography.bodySmall, color = Color.Gray)
@@ -99,65 +443,100 @@ private fun PlannerScreen() {
             Button(onClick = { savePlan() }) { Text("حفظ") }
         }
         Spacer(Modifier.height(8.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { editLandW = landW.toString(); editLandH = landH.toString(); dialog = "land" }) { Text("أبعاد الأرض") }
-            Button(onClick = { name = ""; itemW = "2"; itemH = "2"; dialog = "add" }) { Text("+ إضافة عنصر") }
-            OutlinedButton(onClick = { showTemplates = true }) { Text("قوالب BLUE") }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(onClick = {
+                editLandW = landW.toString()
+                editLandH = landH.toString()
+                dialog = "land"
+            }) { Text("أبعاد الأرض") }
+            Button(onClick = {
+                name = ""
+                itemW = "2"
+                itemH = "2"
+                itemX = "0"
+                itemY = "0"
+                itemRot = "0"
+                lockRatio = false
+                dialog = "add"
+            }) { Text("+ إضافة عنصر") }
+            OutlinedButton(onClick = {
+                savedShapesError = ""
+                showSavedShapes = true
+            }) { Text("Saved Shapes") }
         }
         Spacer(Modifier.height(8.dp))
-        Text("الأرض: ${landW} × ${landH} متر  |  المساحة: ${"%.2f".format(landW * landH)} م²")
+        Text("الأرض: ${"%.2f".format(landW)} × ${"%.2f".format(landH)} متر  |  المساحة: ${"%.2f".format(landW * landH)} م²")
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "اسحب العناصر بإصبعك. اضغط على عنصر لتحديده.",
+            style = MaterialTheme.typography.bodySmall,
+            color = Color.DarkGray
+        )
         Spacer(Modifier.height(6.dp))
-        Text("اسحب العناصر بإصبعك. اضغط على عنصر لتحديده.", style = MaterialTheme.typography.bodySmall, color = Color.DarkGray)
-        Box(Modifier.weight(1f).fillMaxWidth().background(Color.White)) {
-            Canvas(Modifier.fillMaxSize()
-                .pointerInput(landW, landH) {
-                    detectTapGestures { pos ->
-                        val scale = min(size.width / landW, size.height / landH)
-                        val ox = (size.width - landW * scale) / 2f
-                        val oy = (size.height - landH * scale) / 2f
-                        selectedId = items.asReversed().firstOrNull { p ->
-                            val l = ox + p.x * scale
-                            val t = oy + p.y * scale
-                            pos.x in l..(l + p.width * scale) && pos.y in t..(t + p.height * scale)
-                        }?.id
-                    }
-                }
-                .pointerInput(landW, landH) {
-                detectDragGestures(
-                    onDragStart = { pos ->
-                        val scale = min(size.width / landW, size.height / landH)
-                        val ox = (size.width - landW * scale) / 2f
-                        val oy = (size.height - landH * scale) / 2f
-                        selectedId = items.asReversed().firstOrNull { p ->
-                            val l = ox + p.x * scale
-                            val t = oy + p.y * scale
-                            pos.x in l..(l + p.width * scale) && pos.y in t..(t + p.height * scale)
-                        }?.id
-                    },
-                    onDrag = { change, drag ->
-                        val id = selectedId
-                        val scale = min(size.width / landW, size.height / landH)
-                        val ox = (size.width - landW * scale) / 2f
-                        val oy = (size.height - landH * scale) / 2f
-                        if (id != null && scale > 0) {
-                            val index = items.indexOfFirst { it.id == id }
-                            if (index >= 0) {
-                                val p = items[index]
-                                val nx = (p.x + drag.x / scale).coerceIn(0f, (landW - p.width).coerceAtLeast(0f))
-                                val ny = (p.y + drag.y / scale).coerceIn(0f, (landH - p.height).coerceAtLeast(0f))
-                                items[index] = p.copy(x = nx, y = ny)
-                            }
+        Box(
+            Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .background(Color.White)
+                .border(1.dp, Color(0xFFDDDDDD))
+        ) {
+            Canvas(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(landW, landH) {
+                        detectTapGestures { pos ->
+                            val scale = min(size.width / landW, size.height / landH)
+                            val ox = (size.width - landW * scale) / 2f
+                            val oy = (size.height - landH * scale) / 2f
+                            selectedId = items.asReversed().firstOrNull { p ->
+                                hitTestItem(pos, p, ox, oy, scale)
+                            }?.id
                         }
-                        change.consume()
                     }
-                )
-            }) {
+                    .pointerInput(landW, landH) {
+                        detectDragGestures(
+                            onDragStart = { pos ->
+                                val scale = min(size.width / landW, size.height / landH)
+                                val ox = (size.width - landW * scale) / 2f
+                                val oy = (size.height - landH * scale) / 2f
+                                selectedId = items.asReversed().firstOrNull { p ->
+                                    hitTestItem(pos, p, ox, oy, scale)
+                                }?.id
+                            },
+                            onDrag = { change, drag ->
+                                val id = selectedId
+                                val scale = min(size.width / landW, size.height / landH)
+                                if (id != null && scale > 0f) {
+                                    val index = items.indexOfFirst { it.id == id }
+                                    if (index >= 0) {
+                                        val p = items[index]
+                                        val (nx, ny) = clampPositionToLand(
+                                            p.x + drag.x / scale,
+                                            p.y + drag.y / scale,
+                                            p.width,
+                                            p.height,
+                                            p.rotation,
+                                            landW,
+                                            landH
+                                        )
+                                        items[index] = p.copy(x = nx, y = ny)
+                                    }
+                                }
+                                change.consume()
+                            }
+                        )
+                    }
+            ) {
                 val scale = min(size.width / landW, size.height / landH)
                 val plotW = landW * scale
                 val plotH = landH * scale
                 val ox = (size.width - plotW) / 2f
                 val oy = (size.height - plotH) / 2f
-                // subtle one-metre grid
                 for (x in 0..landW.toInt()) {
                     val px = ox + x * scale
                     drawLine(Color(0xFFEAEAEA), Offset(px, oy), Offset(px, oy + plotH), 1f)
@@ -168,53 +547,106 @@ private fun PlannerScreen() {
                 }
                 drawRect(Color(0xFF333333), Offset(ox, oy), Size(plotW, plotH), style = Stroke(3f))
                 items.forEach { p ->
-                    val left = ox + p.x * scale
-                    val top = oy + p.y * scale
-                    val w = p.width * scale
-                    val h = p.height * scale
-                    val c = Color(p.color)
-                    val outline = if (p.shapeType == "BLUE" || p.shapeType == "BLUE_WINTER") {
-                        Path().apply {
-                            val pts = listOf(0.18f to 0f, 0.82f to 0f, 1f to 0.22f, 1f to 0.78f,
-                                0.82f to 1f, 0.18f to 1f, 0f to 0.78f, 0f to 0.22f)
-                            pts.forEachIndexed { index, pt ->
-                                val point = Offset(left + pt.first * w, top + pt.second * h)
-                                if (index == 0) moveTo(point.x, point.y) else lineTo(point.x, point.y)
-                            }
-                            close()
-                        }
-                    } else null
-                    if (outline != null) {
-                        drawPath(outline, c)
-                        drawPath(outline, if (p.id == selectedId) Color(0xFF1565C0) else Color(0xFF6D6255),
-                            style = Stroke(if (p.id == selectedId) 4f else 2f))
-                        drawLine(Color(0xFF6D6255), Offset(left + w * .5f, top), Offset(left + w * .5f, top + h), 1.5f)
-                        drawLine(Color(0xFF6D6255), Offset(left, top + h * .5f), Offset(left + w, top + h * .5f), 1.5f)
-                    } else {
-                        drawRect(c, Offset(left, top), Size(w, h))
-                        drawRect(if (p.id == selectedId) Color(0xFF1565C0) else Color(0xFF6D6255),
-                            Offset(left, top), Size(w, h), style = Stroke(if (p.id == selectedId) 4f else 2f))
-                    }
+                    drawPlanShape(
+                        left = ox + p.x * scale,
+                        top = oy + p.y * scale,
+                        w = p.width * scale,
+                        h = p.height * scale,
+                        colorLong = p.color,
+                        shapeType = p.shapeType,
+                        rotationDeg = p.rotation,
+                        isSelected = p.id == selectedId
+                    )
                 }
             }
         }
         Spacer(Modifier.height(8.dp))
         if (selected != null) {
             Card(Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(10.dp)) {
-                    Text("العنصر المحدد: ${selected.name}", style = MaterialTheme.typography.titleMedium)
-                    Text("${selected.width} × ${selected.height} م  |  الموقع: ${"%.2f".format(selected.x)}, ${"%.2f".format(selected.y)}")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        "العنصر المحدد: ${selected.name}",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    val heightPart = if (selected.tentHeight > 0f) {
+                        "  |  الارتفاع: ${"%.2f".format(selected.tentHeight)} م"
+                    } else ""
+                    Text(
+                        "العرض ${"%.2f".format(selected.width)} × الطول ${"%.2f".format(selected.height)} م$heightPart",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Text(
+                        "الموقع: ${"%.2f".format(selected.x)}, ${"%.2f".format(selected.y)} م  |  الدوران: ${selected.rotation.toInt()}°",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.DarkGray
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
                         OutlinedButton(onClick = {
-                            name = selected.name; itemW = selected.width.toString(); itemH = selected.height.toString(); dialog = "edit"
+                            name = selected.name
+                            itemW = formatMeters(selected.width)
+                            itemH = formatMeters(selected.height)
+                            itemX = formatMeters(selected.x)
+                            itemY = formatMeters(selected.y)
+                            itemRot = selected.rotation.toInt().toString()
+                            itemAspectRatio = if (selected.height > 0f) selected.width / selected.height else 1f
+                            lockRatio = isBlueDome(selected.shapeType)
+                            dialog = "edit"
                         }) { Text("تعديل") }
                         OutlinedButton(onClick = {
-                            items.removeAll { it.id == selected.id }; selectedId = null; status = "تم حذف العنصر"
-                        }) { Text("حذف") }
+                            val idx = items.indexOfFirst { it.id == selected.id }
+                            if (idx >= 0) {
+                                val nextRot = normalizeAngle(selected.rotation + 90f)
+                                val (nx, ny) = clampPositionToLand(
+                                    selected.x, selected.y,
+                                    selected.width, selected.height,
+                                    nextRot, landW, landH
+                                )
+                                items[idx] = selected.copy(rotation = nextRot, x = nx, y = ny)
+                                status = "تم تدوير العنصر إلى ${nextRot.toInt()}°"
+                            }
+                        }) { Text("↻ 90°") }
                         OutlinedButton(onClick = {
-                            items.add(selected.copy(id = System.currentTimeMillis(), x = (selected.x + 0.3f).coerceAtMost((landW-selected.width).coerceAtLeast(0f)), y = (selected.y + 0.3f).coerceAtMost((landH-selected.height).coerceAtLeast(0f))))
+                            val (nx, ny) = clampPositionToLand(
+                                selected.x + 0.4f,
+                                selected.y + 0.4f,
+                                selected.width,
+                                selected.height,
+                                selected.rotation,
+                                landW,
+                                landH
+                            )
+                            val copy = selected.copy(
+                                id = nextItemId(items),
+                                x = nx,
+                                y = ny
+                            )
+                            items.add(copy)
+                            selectedId = copy.id
                             status = "تم نسخ العنصر"
                         }) { Text("نسخ") }
+                        OutlinedButton(onClick = {
+                            items.removeAll { it.id == selected.id }
+                            selectedId = null
+                            status = "تم حذف العنصر"
+                        }) { Text("حذف") }
+                        OutlinedButton(onClick = {
+                            val template = SavedShapeTemplate(
+                                id = "custom_${System.currentTimeMillis()}_${customTemplates.size}",
+                                name = selected.name,
+                                width = selected.width,
+                                length = selected.height,
+                                tentHeight = selected.tentHeight,
+                                color = selected.color,
+                                shapeType = selected.shapeType,
+                                isBuiltIn = false
+                            )
+                            customTemplates.add(template)
+                            saveCustomTemplates()
+                            status = "تم حفظ ${template.name} في Saved Shapes"
+                        }) { Text("حفظ كقالب") }
                     }
                 }
             }
@@ -225,49 +657,51 @@ private fun PlannerScreen() {
         Text(status, style = MaterialTheme.typography.bodySmall, color = Color(0xFF47734B))
     }
 
-    if (showTemplates) AlertDialog(
-        onDismissRequest = { showTemplates = false },
-        title = { Text("قوالب خيام BLUE") },
-        text = { Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("اختر القالب لإضافته إلى الأرض. يمكنك تعديل أبعاده بعد إضافته.")
-            Button(onClick = {
-                val w = 4.35f; val h = 5.70f
-                if (w <= landW && h <= landH) {
-                    val p = PlanItem(System.currentTimeMillis(), "BLUE - Standard", w, h, 0f, 0f, 0xFFD8B98D, "BLUE")
-                    items.add(p); selectedId = p.id
-                } else status = "أبعاد الأرض أصغر من القالب؛ كبّر الأرض أولاً"
-                showTemplates = false
-            }, modifier = Modifier.fillMaxWidth()) { Text("BLUE Standard · 5.70 × 4.35 م") }
-            Button(onClick = {
-                val w = 5.70f; val h = 7.55f
-                if (w <= landW && h <= landH) {
-                    val p = PlanItem(System.currentTimeMillis(), "BLUE - Winterization", w, h, 0f, 0f, 0xFFC7DCE5, "BLUE_WINTER")
-                    items.add(p); selectedId = p.id
-                } else status = "أبعاد الأرض أصغر من القالب؛ كبّر الأرض أولاً"
-                showTemplates = false
-            }, modifier = Modifier.fillMaxWidth()) { Text("BLUE Winterization · 7.55 × 5.70 م") }
-        } },
-        confirmButton = { TextButton(onClick = { showTemplates = false }) { Text("إغلاق") } }
-    )
+    if (showSavedShapes) {
+        SavedShapesDialog(
+            templates = savedLibrary,
+            errorMessage = savedShapesError,
+            onDismiss = {
+                savedShapesError = ""
+                showSavedShapes = false
+            },
+            onAddToWorkspace = { template -> placeTemplate(template) },
+            onDeleteCustom = { template ->
+                if (!template.isBuiltIn) {
+                    customTemplates.removeAll { it.id == template.id }
+                    saveCustomTemplates()
+                }
+            }
+        )
+    }
 
     if (dialog == "land") AlertDialog(
         onDismissRequest = { dialog = "" },
         title = { Text("أبعاد الأرض بالمتر") },
-        text = { Column {
-            NumberField("العرض", editLandW) { editLandW = it }
-            NumberField("الطول", editLandH) { editLandH = it }
-        } },
-        confirmButton = { TextButton(onClick = {
-            val w = editLandW.toFloatOrNull(); val h = editLandH.toFloatOrNull()
-            if (w != null && h != null && w > 0 && h > 0) {
-                landW = w; landH = h
-                items.indices.forEach { i ->
-                    val p = items[i]
-                    items[i] = p.copy(x = p.x.coerceIn(0f, (w-p.width).coerceAtLeast(0f)), y = p.y.coerceIn(0f, (h-p.height).coerceAtLeast(0f)))
-                }
-                dialog = ""
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                NumberField("العرض", editLandW) { editLandW = it }
+                NumberField("الطول", editLandH) { editLandH = it }
             }
-        }) { Text("اعتماد") } },
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val w = editLandW.parseDecimal()
+                val h = editLandH.parseDecimal()
+                if (w != null && h != null && w > 0f && h > 0f) {
+                    landW = w
+                    landH = h
+                    items.indices.forEach { i ->
+                        val p = items[i]
+                        val (nx, ny) = clampPositionToLand(
+                            p.x, p.y, p.width, p.height, p.rotation, w, h
+                        )
+                        items[i] = p.copy(x = nx, y = ny)
+                    }
+                    dialog = ""
+                }
+            }) { Text("اعتماد") }
+        },
         dismissButton = { TextButton(onClick = { dialog = "" }) { Text("إلغاء") } }
     )
 
@@ -276,35 +710,266 @@ private fun PlannerScreen() {
         AlertDialog(
             onDismissRequest = { dialog = "" },
             title = { Text(if (editing) "تعديل العنصر" else "إضافة عنصر") },
-            text = { Column {
-                OutlinedTextField(name, { name = it }, label = { Text("اسم العنصر") }, singleLine = true)
-                NumberField("العرض بالمتر", itemW) { itemW = it }
-                NumberField("الطول بالمتر", itemH) { itemH = it }
-            } },
-            confirmButton = { TextButton(onClick = {
-                val w = itemW.toFloatOrNull(); val h = itemH.toFloatOrNull()
-                if (name.isNotBlank() && w != null && h != null && w > 0 && h > 0 && w <= landW && h <= landH) {
-                    if (editing) {
-                        val index = items.indexOfFirst { it.id == selectedId }
-                        if (index >= 0) {
-                            val p = items[index]
-                            items[index] = p.copy(name = name, width = w, height = h,
-                                x = p.x.coerceIn(0f, (landW-w).coerceAtLeast(0f)), y = p.y.coerceIn(0f, (landH-h).coerceAtLeast(0f)))
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("اسم العنصر") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    NumberField("العرض بالمتر", itemW) { newVal ->
+                        itemW = newVal
+                        if (editing && lockRatio) {
+                            val w = newVal.parseDecimal()
+                            if (w != null && w > 0f && itemAspectRatio > 0f) {
+                                itemH = formatMeters(w / itemAspectRatio)
+                            }
                         }
-                    } else {
-                        val p = PlanItem(System.currentTimeMillis(), name, w, h, 0f, 0f)
-                        items.add(p); selectedId = p.id
                     }
-                    dialog = ""
+                    NumberField("الطول بالمتر", itemH) { newVal ->
+                        itemH = newVal
+                        if (editing && lockRatio) {
+                            val h = newVal.parseDecimal()
+                            if (h != null && h > 0f && itemAspectRatio > 0f) {
+                                itemW = formatMeters(h * itemAspectRatio)
+                            }
+                        }
+                    }
+                    if (editing) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(
+                                checked = lockRatio,
+                                onCheckedChange = { checked ->
+                                    lockRatio = checked
+                                    val w = itemW.parseDecimal()
+                                    val h = itemH.parseDecimal()
+                                    if (checked && w != null && h != null && h > 0f) {
+                                        itemAspectRatio = w / h
+                                    }
+                                }
+                            )
+                            Text("الحفاظ على النسبة", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Box(Modifier.weight(1f)) {
+                                NumberField("الموقع X (م)", itemX) { itemX = it }
+                            }
+                            Box(Modifier.weight(1f)) {
+                                NumberField("الموقع Y (م)", itemY) { itemY = it }
+                            }
+                        }
+                        NumberField("الدوران (درجة)", itemRot) { itemRot = it }
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            OutlinedButton(onClick = {
+                                val r = itemRot.parseDecimal() ?: 0f
+                                itemRot = normalizeAngle(r - 90f).toInt().toString()
+                            }) { Text("-90°") }
+                            OutlinedButton(onClick = {
+                                val r = itemRot.parseDecimal() ?: 0f
+                                itemRot = normalizeAngle(r + 15f).toInt().toString()
+                            }) { Text("+15°") }
+                            OutlinedButton(onClick = {
+                                val r = itemRot.parseDecimal() ?: 0f
+                                itemRot = normalizeAngle(r + 90f).toInt().toString()
+                            }) { Text("+90°") }
+                        }
+                        val heightInfo = selected?.tentHeight ?: 0f
+                        if (heightInfo > 0f) {
+                            Text(
+                                "الارتفاع (خارجي): ${formatMeters(heightInfo)} متر",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.DarkGray
+                            )
+                        }
+                    }
                 }
-            }) { Text("اعتماد") } },
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val w = itemW.parseDecimal()
+                    val h = itemH.parseDecimal()
+                    if (name.isNotBlank() && w != null && h != null && w > 0f && h > 0f && w <= landW && h <= landH) {
+                        if (editing) {
+                            val index = items.indexOfFirst { it.id == selectedId }
+                            if (index >= 0) {
+                                val p = items[index]
+                                val rawX = itemX.parseDecimal() ?: p.x
+                                val rawY = itemY.parseDecimal() ?: p.y
+                                val rot = normalizeAngle(itemRot.parseDecimal() ?: p.rotation)
+                                val (nx, ny) = clampPositionToLand(rawX, rawY, w, h, rot, landW, landH)
+                                items[index] = p.copy(
+                                    name = name.trim(),
+                                    width = w,
+                                    height = h,
+                                    x = nx,
+                                    y = ny,
+                                    rotation = rot
+                                )
+                                status = "تم تحديث العنصر"
+                            }
+                        } else {
+                            val p = PlanItem(
+                                id = nextItemId(items),
+                                name = name.trim(),
+                                width = w,
+                                height = h,
+                                x = 0f,
+                                y = 0f
+                            )
+                            items.add(p)
+                            selectedId = p.id
+                            status = "تمت إضافة العنصر"
+                        }
+                        dialog = ""
+                    }
+                }) { Text("اعتماد") }
+            },
             dismissButton = { TextButton(onClick = { dialog = "" }) { Text("إلغاء") } }
         )
     }
 }
 
 @Composable
+private fun SavedShapesDialog(
+    templates: List<SavedShapeTemplate>,
+    errorMessage: String,
+    onDismiss: () -> Unit,
+    onAddToWorkspace: (SavedShapeTemplate) -> Unit,
+    onDeleteCustom: (SavedShapeTemplate) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Saved Shapes") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (errorMessage.isNotBlank()) {
+                    Text(
+                        errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                items(templates, key = { it.id }) { template ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        tonalElevation = 1.dp,
+                        color = Color(0xFFFAFAFA)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .border(1.dp, Color(0xFFE0E0E0), RoundedCornerShape(10.dp))
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(64.dp)
+                                        .background(Color.White, RoundedCornerShape(8.dp))
+                                        .border(1.dp, Color(0xFFE5E5E5), RoundedCornerShape(8.dp))
+                                        .padding(6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    ShapePreviewCanvas(template)
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        template.name,
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Text(
+                                        "Width: ${"%.2f".format(template.width)} m · Length: ${"%.2f".format(template.length)} m",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.DarkGray
+                                    )
+                                    if (template.tentHeight > 0f) {
+                                        Text(
+                                            "Height: ${"%.2f".format(template.tentHeight)} m",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.Gray
+                                        )
+                                    }
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { onAddToWorkspace(template) },
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Add to Workspace")
+                                }
+                                if (!template.isBuiltIn) {
+                                    TextButton(onClick = { onDeleteCustom(template) }) {
+                                        Text("حذف")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text("إغلاق") } }
+    )
+}
+
+@Composable
+private fun ShapePreviewCanvas(template: SavedShapeTemplate) {
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val safeW = template.width.coerceAtLeast(0.1f)
+        val safeL = template.length.coerceAtLeast(0.1f)
+        val scale = min(size.width / safeW, size.height / safeL)
+        val drawW = safeW * scale
+        val drawH = safeL * scale
+        val left = (size.width - drawW) / 2f
+        val top = (size.height - drawH) / 2f
+        drawPlanShape(
+            left = left,
+            top = top,
+            w = drawW,
+            h = drawH,
+            colorLong = template.color,
+            shapeType = template.shapeType,
+            rotationDeg = 0f,
+            isSelected = false
+        )
+    }
+}
+
+@Composable
 private fun NumberField(label: String, value: String, onChange: (String) -> Unit) {
-    OutlinedTextField(value, onChange, label = { Text(label) }, singleLine = true,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal), modifier = Modifier.fillMaxWidth())
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+        modifier = Modifier.fillMaxWidth()
+    )
 }
