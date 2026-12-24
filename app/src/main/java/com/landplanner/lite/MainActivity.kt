@@ -20,6 +20,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -29,9 +30,17 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextMeasurer
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.rememberTextMeasurer
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Locale
@@ -203,15 +212,18 @@ private fun DrawScope.drawPlanShape(
     colorLong: Long,
     shapeType: String,
     rotationDeg: Float,
-    isSelected: Boolean
+    isSelected: Boolean,
+    label: String? = null,
+    textMeasurer: TextMeasurer? = null
 ) {
     val fill = Color(colorLong)
     val strokeColor = if (isSelected) Color(0xFF1565C0) else Color(0xFF6D6255)
     val strokeWidth = if (isSelected) 4f else 2f
     val center = Offset(left + w / 2f, top + h / 2f)
+    val normRot = normalizeAngle(rotationDeg)
 
     withTransform({
-        rotate(degrees = normalizeAngle(rotationDeg), pivot = center)
+        rotate(degrees = normRot, pivot = center)
     }) {
         if (isBlueDome(shapeType)) {
             val outline = Path().apply {
@@ -238,6 +250,53 @@ private fun DrawScope.drawPlanShape(
         } else {
             drawRect(fill, Offset(left, top), Size(w, h))
             drawRect(strokeColor, Offset(left, top), Size(w, h), style = Stroke(strokeWidth))
+        }
+    }
+
+    if (!label.isNullOrBlank() && textMeasurer != null) {
+        val (extW, extH) = rotatedExtents(w, h, normRot)
+        val availW = (min(extW, maxOf(w, h)) - 10f).toInt()
+        val availH = (extH - 8f).toInt()
+        if (availW >= 24 && availH >= 16) {
+            val fontSize = when {
+                min(w, h) >= 130f -> 11.sp
+                min(w, h) >= 85f -> 10.sp
+                else -> 8.5.sp
+            }
+            val measured = textMeasurer.measure(
+                text = label,
+                style = TextStyle(
+                    color = Color(0xFF1A1A1A),
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.SemiBold,
+                    textAlign = TextAlign.Center
+                ),
+                overflow = TextOverflow.Ellipsis,
+                maxLines = 2,
+                constraints = Constraints(
+                    maxWidth = availW,
+                    maxHeight = availH
+                )
+            )
+            val padX = 6f
+            val padY = 3f
+            val pillW = measured.size.width + padX * 2f
+            val pillH = measured.size.height + padY * 2f
+            val pillLeft = center.x - pillW / 2f
+            val pillTop = center.y - pillH / 2f
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.80f),
+                topLeft = Offset(pillLeft, pillTop),
+                size = Size(pillW, pillH),
+                cornerRadius = CornerRadius(6f, 6f)
+            )
+            drawText(
+                textLayoutResult = measured,
+                topLeft = Offset(
+                    center.x - measured.size.width / 2f,
+                    center.y - measured.size.height / 2f
+                )
+            )
         }
     }
 }
@@ -478,6 +537,7 @@ private fun PlannerScreen() {
             color = Color.DarkGray
         )
         Spacer(Modifier.height(6.dp))
+        val textMeasurer = rememberTextMeasurer()
         Box(
             Modifier
                 .weight(1f)
@@ -555,7 +615,9 @@ private fun PlannerScreen() {
                         colorLong = p.color,
                         shapeType = p.shapeType,
                         rotationDeg = p.rotation,
-                        isSelected = p.id == selectedId
+                        isSelected = p.id == selectedId,
+                        label = p.name,
+                        textMeasurer = textMeasurer
                     )
                 }
             }
