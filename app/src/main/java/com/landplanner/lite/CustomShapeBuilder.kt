@@ -357,7 +357,18 @@ internal fun CustomShapeBuilderDialog(
     // Save metadata state
     var shapeName by remember { mutableStateOf("") }
     var category by remember { mutableStateOf("Buildings") }
-    var selectedColor by remember { mutableLongStateOf(CUSTOM_SHAPE_COLORS[2]) }
+    var appearance by remember {
+        mutableStateOf(
+            ShapeAppearance(
+                fillColor = CUSTOM_SHAPE_COLORS[2],
+                fillAlpha = 1.0f,
+                borderEnabled = true,
+                borderColor = DEFAULT_LEGACY_BORDER_COLOR,
+                borderAlpha = 1.0f,
+                borderThickness = BorderThicknessPreset.MEDIUM.px
+            )
+        )
+    }
     var saveError by remember { mutableStateOf("") }
 
     fun pushUndoSnapshot() {
@@ -579,7 +590,7 @@ internal fun CustomShapeBuilderDialog(
                             PolygonDrawingCanvas(
                                 vertices = polyVertices,
                                 closed = polyClosed,
-                                fillColor = Color(selectedColor),
+                                appearance = appearance,
                                 onAddVertex = { pt ->
                                     if (!polyClosed) {
                                         pushUndoSnapshot()
@@ -713,7 +724,7 @@ internal fun CustomShapeBuilderDialog(
                                         normVertices = activeNormVertices,
                                         widthMeters = activeWidth,
                                         lengthMeters = activeLength,
-                                        fillColor = Color(selectedColor),
+                                        appearance = appearance,
                                         showEdgeLabels = mode != BuilderMode.CIRCLE && activeNormVertices.size <= 12
                                     )
                                 }
@@ -883,29 +894,15 @@ internal fun CustomShapeBuilderDialog(
                                     )
                                 }
                             }
-                            Text("Color", style = MaterialTheme.typography.labelMedium, color = Color.DarkGray)
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                CUSTOM_SHAPE_COLORS.forEach { colorLong ->
-                                    val isChosen = selectedColor == colorLong
-                                    Box(
-                                        modifier = Modifier
-                                            .size(36.dp)
-                                            .clip(CircleShape)
-                                            .background(Color(colorLong))
-                                            .border(
-                                                width = if (isChosen) 3.dp else 1.dp,
-                                                color = if (isChosen) Color(0xFF1565C0) else Color(0xFF888888),
-                                                shape = CircleShape
-                                            )
-                                            .clickable { selectedColor = colorLong }
-                                    )
-                                }
-                            }
+                            ShapeAppearancePanel(
+                                appearance = appearance,
+                                onAppearanceChange = { appearance = it },
+                                shapeType = currentShapeType,
+                                vertices = activeNormVertices,
+                                widthMeters = activeWidth.coerceAtLeast(0.5f),
+                                lengthMeters = activeLength.coerceAtLeast(0.5f),
+                                showPreview = true
+                            )
                             if (saveError.isNotBlank()) {
                                 Text(saveError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                             }
@@ -943,19 +940,21 @@ internal fun CustomShapeBuilderDialog(
                                 BuilderMode.CIRCLE -> circleNormalizedVertices()
                                 BuilderMode.POLYGON -> activeNormVertices.toList()
                             }
+                            val finalAppearance = appearance.normalized()
                             val template = SavedShapeTemplate(
                                 id = "custom_${now}_${(Math.random() * 9999).toInt()}",
                                 name = shapeName.trim(),
                                 width = activeWidth,
                                 length = activeLength,
                                 tentHeight = 0f,
-                                color = selectedColor,
+                                color = finalAppearance.fillColor,
                                 shapeType = currentShapeType,
                                 isBuiltIn = false,
                                 category = category.trim(),
                                 vertices = storedVerts,
                                 createdAt = now,
-                                updatedAt = now
+                                updatedAt = now,
+                                appearance = finalAppearance
                             )
                             onSaveTemplate(template)
                         },
@@ -971,7 +970,7 @@ internal fun CustomShapeBuilderDialog(
 private fun PolygonDrawingCanvas(
     vertices: List<Pair<Float, Float>>,
     closed: Boolean,
-    fillColor: Color,
+    appearance: ShapeAppearance,
     draggingIndex: Int,
     onAddVertex: (Pair<Float, Float>) -> Unit,
     onStartDragVertex: (Int) -> Unit,
@@ -1052,13 +1051,33 @@ private fun PolygonDrawingCanvas(
                     if (closed && vertices.size >= 3) close()
                 }
                 if (closed && vertices.size >= 3) {
-                    drawPath(path, fillColor.copy(alpha = 0.65f))
+                    if (appearance.fillAlpha > 0f) {
+                        drawPath(path, resolveFillColor(appearance))
+                    }
+                    if (!selfHit && appearance.borderEnabled && appearance.borderAlpha > 0f) {
+                        drawPath(
+                            path,
+                            resolveBorderColor(appearance),
+                            style = Stroke(
+                                width = appearance.borderThickness.coerceIn(MIN_BORDER_THICKNESS_PX, MAX_BORDER_THICKNESS_PX),
+                                join = StrokeJoin.Miter,
+                                cap = StrokeCap.Square
+                            )
+                        )
+                    } else if (selfHit) {
+                        drawPath(
+                            path,
+                            strokeColor,
+                            style = Stroke(width = 3f, join = StrokeJoin.Miter, cap = StrokeCap.Square)
+                        )
+                    }
+                } else {
+                    drawPath(
+                        path,
+                        strokeColor,
+                        style = Stroke(width = 3f, join = StrokeJoin.Miter, cap = StrokeCap.Square)
+                    )
                 }
-                drawPath(
-                    path,
-                    strokeColor,
-                    style = Stroke(width = 3f, join = StrokeJoin.Miter, cap = StrokeCap.Square)
-                )
 
                 // Numbered vertex handles
                 vertices.forEachIndexed { idx, (vx, vy) ->
@@ -1089,11 +1108,12 @@ private fun BuilderPreviewCanvas(
     normVertices: List<Pair<Float, Float>>,
     widthMeters: Float,
     lengthMeters: Float,
-    fillColor: Color,
+    appearance: ShapeAppearance,
     showEdgeLabels: Boolean
 ) {
     val textMeasurer = rememberTextMeasurer()
     Canvas(modifier = Modifier.fillMaxSize()) {
+        drawCheckerboard(cellSize = 10f)
         if (normVertices.size < 3 || widthMeters <= 0f || lengthMeters <= 0f) return@Canvas
         val pad = 18f
         val availW = max(size.width - pad * 2f, 10f)
@@ -1111,12 +1131,20 @@ private fun BuilderPreviewCanvas(
             }
             close()
         }
-        drawPath(path, fillColor)
-        drawPath(
-            path,
-            Color(0xFF1565C0),
-            style = Stroke(width = 2.5f, join = StrokeJoin.Miter, cap = StrokeCap.Square)
-        )
+        if (appearance.fillAlpha > 0f) {
+            drawPath(path, resolveFillColor(appearance))
+        }
+        if (appearance.borderEnabled && appearance.borderAlpha > 0f) {
+            drawPath(
+                path,
+                resolveBorderColor(appearance),
+                style = Stroke(
+                    width = appearance.borderThickness.coerceIn(MIN_BORDER_THICKNESS_PX, MAX_BORDER_THICKNESS_PX),
+                    join = StrokeJoin.Miter,
+                    cap = StrokeCap.Square
+                )
+            )
+        }
 
         if (showEdgeLabels) {
             val edges = polygonEdgeLengthsMeters(normVertices, widthMeters, lengthMeters)
