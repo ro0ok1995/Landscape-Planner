@@ -51,9 +51,9 @@ import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 
-private fun formatMeters(value: Float): String = String.format(Locale.US, "%.2f", value)
+internal fun formatMeters(value: Float): String = String.format(Locale.US, "%.2f", value)
 
-private fun String.parseDecimal(): Float? = replace(',', '.').trim().toFloatOrNull()
+internal fun String.parseDecimal(): Float? = replace(',', '.').trim().toFloatOrNull()
 
 private const val PREFS_NAME = "land_planner"
 private const val KEY_LAND_W = "landW"
@@ -61,12 +61,12 @@ private const val KEY_LAND_H = "landH"
 private const val KEY_ITEMS = "items"
 private const val KEY_SAVED_SHAPES = "saved_shapes"
 
-private const val SHAPE_RECT = "RECT"
-private const val SHAPE_BLUE_STANDARD = "BLUE"
-private const val SHAPE_BLUE_WINTER = "BLUE_WINTER"
+internal const val SHAPE_RECT = "RECT"
+internal const val SHAPE_BLUE_STANDARD = "BLUE"
+internal const val SHAPE_BLUE_WINTER = "BLUE_WINTER"
 
 // Preserved existing approximate geodesic dome top-view footprint polygon.
-private val BLUE_DOME_POLYGON = listOf(
+internal val BLUE_DOME_POLYGON = listOf(
     0.18f to 0f,
     0.82f to 0f,
     1f to 0.22f,
@@ -77,7 +77,7 @@ private val BLUE_DOME_POLYGON = listOf(
     0f to 0.22f
 )
 
-private data class SavedShapeTemplate(
+internal data class SavedShapeTemplate(
     val id: String,
     val name: String,
     val width: Float,
@@ -85,7 +85,11 @@ private data class SavedShapeTemplate(
     val tentHeight: Float = 0f,
     val color: Long = 0xFFD8B98D,
     val shapeType: String = SHAPE_RECT,
-    val isBuiltIn: Boolean = false
+    val isBuiltIn: Boolean = false,
+    val category: String = "",
+    val vertices: List<Pair<Float, Float>> = emptyList(),
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
 )
 
 // Single source of truth for the two existing BLUE dome tent templates.
@@ -98,7 +102,8 @@ private val BUILT_IN_BLUE_TEMPLATES = listOf(
         tentHeight = 2.50f,
         color = 0xFFD8B98D,
         shapeType = SHAPE_BLUE_STANDARD,
-        isBuiltIn = true
+        isBuiltIn = true,
+        category = "Tents"
     ),
     SavedShapeTemplate(
         id = "blue_winterization",
@@ -108,7 +113,8 @@ private val BUILT_IN_BLUE_TEMPLATES = listOf(
         tentHeight = 2.50f,
         color = 0xFFC7DCE5,
         shapeType = SHAPE_BLUE_WINTER,
-        isBuiltIn = true
+        isBuiltIn = true,
+        category = "Tents"
     )
 )
 
@@ -123,7 +129,8 @@ private data class PlanItem(
     val shapeType: String = SHAPE_RECT,
     val rotation: Float = 0f,
     val tentHeight: Float = 0f, // Vertical structure height in meters, separate from footprint
-    val sourceTemplateId: String = ""
+    val sourceTemplateId: String = "",
+    val vertices: List<Pair<Float, Float>> = emptyList()
 )
 
 private fun normalizeAngle(degrees: Float): Float {
@@ -131,7 +138,7 @@ private fun normalizeAngle(degrees: Float): Float {
     return if (mod < 0f) mod + 360f else mod
 }
 
-private fun isBlueDome(shapeType: String): Boolean =
+internal fun isBlueDome(shapeType: String): Boolean =
     shapeType == SHAPE_BLUE_STANDARD || shapeType == SHAPE_BLUE_WINTER
 
 private fun nextItemId(items: List<PlanItem>): Long {
@@ -207,11 +214,7 @@ private fun computeWorldBounds(item: PlanItem): WorldBounds {
     val rad = norm * PI / 180.0
     val cosA = cos(rad).toFloat()
     val sinA = sin(rad).toFloat()
-    val localPoints = if (isBlueDome(item.shapeType)) {
-        BLUE_DOME_POLYGON
-    } else {
-        listOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)
-    }
+    val localPoints = resolveNormalizedVertices(item.shapeType, item.vertices)
     var minX = Float.POSITIVE_INFINITY
     var maxX = Float.NEGATIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
@@ -398,8 +401,9 @@ private fun hitTestItem(pos: Offset, item: PlanItem, ox: Float, oy: Float, scale
     val localX = (dx * cos(rad) - dy * sin(rad)).toFloat() + w / 2f
     val localY = (dx * sin(rad) + dy * cos(rad)).toFloat() + h / 2f
     if (localX !in 0f..w || localY !in 0f..h) return false
-    return if (isBlueDome(item.shapeType)) {
-        val scaledPoly = BLUE_DOME_POLYGON.map { (it.first * w) to (it.second * h) }
+    return if (isBlueDome(item.shapeType) || item.shapeType == SHAPE_POLYGON || item.shapeType == SHAPE_CIRCLE || item.vertices.size >= 3) {
+        val poly = resolveNormalizedVertices(item.shapeType, item.vertices)
+        val scaledPoly = poly.map { (it.first * w) to (it.second * h) }
         pointInPolygon(localX, localY, scaledPoly)
     } else {
         true
@@ -416,7 +420,8 @@ private fun DrawScope.drawPlanShape(
     rotationDeg: Float,
     isSelected: Boolean,
     label: String? = null,
-    textMeasurer: TextMeasurer? = null
+    textMeasurer: TextMeasurer? = null,
+    vertices: List<Pair<Float, Float>> = emptyList()
 ) {
     val fill = Color(colorLong)
     val strokeColor = if (isSelected) Color(0xFF1565C0) else Color(0xFF6D6255)
@@ -427,31 +432,48 @@ private fun DrawScope.drawPlanShape(
     withTransform({
         rotate(degrees = normRot, pivot = center)
     }) {
-        if (isBlueDome(shapeType)) {
-            val outline = Path().apply {
-                BLUE_DOME_POLYGON.forEachIndexed { index, pt ->
-                    val point = Offset(left + pt.first * w, top + pt.second * h)
-                    if (index == 0) moveTo(point.x, point.y) else lineTo(point.x, point.y)
+        when {
+            isBlueDome(shapeType) -> {
+                val outline = Path().apply {
+                    BLUE_DOME_POLYGON.forEachIndexed { index, pt ->
+                        val point = Offset(left + pt.first * w, top + pt.second * h)
+                        if (index == 0) moveTo(point.x, point.y) else lineTo(point.x, point.y)
+                    }
+                    close()
                 }
-                close()
+                drawPath(outline, fill)
+                drawPath(outline, strokeColor, style = Stroke(strokeWidth))
+                drawLine(
+                    Color(0xFF6D6255),
+                    Offset(left + w * 0.5f, top),
+                    Offset(left + w * 0.5f, top + h),
+                    1.5f
+                )
+                drawLine(
+                    Color(0xFF6D6255),
+                    Offset(left, top + h * 0.5f),
+                    Offset(left + w, top + h * 0.5f),
+                    1.5f
+                )
             }
-            drawPath(outline, fill)
-            drawPath(outline, strokeColor, style = Stroke(strokeWidth))
-            drawLine(
-                Color(0xFF6D6255),
-                Offset(left + w * 0.5f, top),
-                Offset(left + w * 0.5f, top + h),
-                1.5f
-            )
-            drawLine(
-                Color(0xFF6D6255),
-                Offset(left, top + h * 0.5f),
-                Offset(left + w, top + h * 0.5f),
-                1.5f
-            )
-        } else {
-            drawRect(fill, Offset(left, top), Size(w, h))
-            drawRect(strokeColor, Offset(left, top), Size(w, h), style = Stroke(strokeWidth))
+
+            shapeType == SHAPE_CIRCLE || shapeType == SHAPE_POLYGON || vertices.size >= 3 -> {
+                val poly = resolveNormalizedVertices(shapeType, vertices)
+                val outline = Path().apply {
+                    poly.forEachIndexed { index, pt ->
+                        val point = Offset(left + pt.first * w, top + pt.second * h)
+                        if (index == 0) moveTo(point.x, point.y) else lineTo(point.x, point.y)
+                    }
+                    close()
+                }
+                drawPath(outline, fill)
+                drawPath(outline, strokeColor, style = Stroke(strokeWidth))
+            }
+
+            else -> {
+                drawRect(fill, Offset(left, top), Size(w, h))
+                drawRect(strokeColor, Offset(left, top), Size(w, h), style = Stroke(strokeWidth))
+            }
         }
     }
 
@@ -522,7 +544,8 @@ private fun loadItemsFromJson(raw: String?): List<PlanItem> {
                         shapeType = o.optString("shapeType", SHAPE_RECT),
                         rotation = normalizeAngle(o.optDouble("rotation", 0.0).toFloat()),
                         tentHeight = o.optDouble("tentHeight", 0.0).toFloat(),
-                        sourceTemplateId = o.optString("sourceTemplateId", "")
+                        sourceTemplateId = o.optString("sourceTemplateId", ""),
+                        vertices = verticesFromJsonArray(o.optJSONArray("vertices"))
                     )
                 )
             }
@@ -545,6 +568,9 @@ private fun itemsToJson(items: List<PlanItem>): String {
             put("rotation", normalizeAngle(p.rotation))
             put("tentHeight", p.tentHeight)
             put("sourceTemplateId", p.sourceTemplateId)
+            if (p.vertices.isNotEmpty()) {
+                put("vertices", verticesToJsonArray(p.vertices))
+            }
         })
     }
     return arr.toString()
@@ -566,7 +592,11 @@ private fun loadCustomTemplates(raw: String?): List<SavedShapeTemplate> {
                         tentHeight = o.optDouble("tentHeight", 0.0).toFloat(),
                         color = o.optLong("color", 0xFFD8B98D),
                         shapeType = o.optString("shapeType", SHAPE_RECT),
-                        isBuiltIn = false
+                        isBuiltIn = false,
+                        category = o.optString("category", ""),
+                        vertices = verticesFromJsonArray(o.optJSONArray("vertices")),
+                        createdAt = o.optLong("createdAt", 0L),
+                        updatedAt = o.optLong("updatedAt", 0L)
                     )
                 )
             }
@@ -585,6 +615,12 @@ private fun customTemplatesToJson(templates: List<SavedShapeTemplate>): String {
             put("tentHeight", t.tentHeight)
             put("color", t.color)
             put("shapeType", t.shapeType)
+            put("category", t.category)
+            if (t.vertices.isNotEmpty()) {
+                put("vertices", verticesToJsonArray(t.vertices))
+            }
+            put("createdAt", t.createdAt)
+            put("updatedAt", t.updatedAt)
         })
     }
     return arr.toString()
@@ -609,6 +645,7 @@ private fun PlannerScreen() {
     var selectedId by remember { mutableStateOf<Long?>(null) }
     var dialog by remember { mutableStateOf("") }
     var showSavedShapes by remember { mutableStateOf(false) }
+    var showShapeBuilder by remember { mutableStateOf(false) }
     var savedShapesError by remember { mutableStateOf("") }
 
     var name by remember { mutableStateOf("") }
@@ -625,7 +662,7 @@ private fun PlannerScreen() {
     var status by remember { mutableStateOf("جاهز") }
 
     val savedLibrary by remember {
-        derivedStateOf { BUILT_IN_BLUE_TEMPLATES + customTemplates }
+        derivedStateOf { customTemplates + BUILT_IN_BLUE_TEMPLATES }
     }
 
     fun savePlan() {
@@ -669,7 +706,8 @@ private fun PlannerScreen() {
             shapeType = template.shapeType,
             rotation = 0f,
             tentHeight = template.tentHeight,
-            sourceTemplateId = template.id
+            sourceTemplateId = template.id,
+            vertices = template.vertices.toList()
         )
         items.add(newItem)
         selectedId = newItem.id
@@ -728,7 +766,7 @@ private fun PlannerScreen() {
             OutlinedButton(onClick = {
                 savedShapesError = ""
                 showSavedShapes = true
-            }) { Text("Saved Shapes") }
+            }) { Text("My Shapes / أشكالي") }
         }
         Spacer(Modifier.height(8.dp))
         Text("الأرض: ${"%.2f".format(landW)} × ${"%.2f".format(landH)} متر  |  المساحة: ${"%.2f".format(landW * landH)} م²")
@@ -819,7 +857,8 @@ private fun PlannerScreen() {
                         rotationDeg = p.rotation,
                         isSelected = p.id == selectedId,
                         label = p.name,
-                        textMeasurer = textMeasurer
+                        textMeasurer = textMeasurer,
+                        vertices = p.vertices
                     )
                 }
                 val selectedItem = items.firstOrNull { it.id == selectedId }
@@ -924,19 +963,24 @@ private fun PlannerScreen() {
                             status = "تم حذف العنصر"
                         }) { Text("حذف") }
                         OutlinedButton(onClick = {
+                            val now = System.currentTimeMillis()
                             val template = SavedShapeTemplate(
-                                id = "custom_${System.currentTimeMillis()}_${customTemplates.size}",
+                                id = "custom_${now}_${customTemplates.size}",
                                 name = selected.name,
                                 width = selected.width,
                                 length = selected.height,
                                 tentHeight = selected.tentHeight,
                                 color = selected.color,
                                 shapeType = selected.shapeType,
-                                isBuiltIn = false
+                                isBuiltIn = false,
+                                category = "",
+                                vertices = selected.vertices.toList(),
+                                createdAt = now,
+                                updatedAt = now
                             )
                             customTemplates.add(template)
                             saveCustomTemplates()
-                            status = "تم حفظ ${template.name} في Saved Shapes"
+                            status = "تم حفظ ${template.name} في My Shapes"
                         }) { Text("حفظ كقالب") }
                     }
                 }
@@ -956,12 +1000,29 @@ private fun PlannerScreen() {
                 savedShapesError = ""
                 showSavedShapes = false
             },
+            onCreateNewShape = {
+                savedShapesError = ""
+                showShapeBuilder = true
+            },
             onAddToWorkspace = { template -> placeTemplate(template) },
             onDeleteCustom = { template ->
                 if (!template.isBuiltIn) {
                     customTemplates.removeAll { it.id == template.id }
                     saveCustomTemplates()
                 }
+            }
+        )
+    }
+
+    if (showShapeBuilder) {
+        CustomShapeBuilderDialog(
+            onDismiss = { showShapeBuilder = false },
+            onSaveTemplate = { template ->
+                customTemplates.add(0, template)
+                saveCustomTemplates()
+                showShapeBuilder = false
+                showSavedShapes = true
+                status = "تم حفظ الشكل ${template.name} في أشكالي"
             }
         )
     }
@@ -1130,14 +1191,21 @@ private fun SavedShapesDialog(
     templates: List<SavedShapeTemplate>,
     errorMessage: String,
     onDismiss: () -> Unit,
+    onCreateNewShape: () -> Unit,
     onAddToWorkspace: (SavedShapeTemplate) -> Unit,
     onDeleteCustom: (SavedShapeTemplate) -> Unit
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Saved Shapes") },
+        title = { Text("My Shapes / أشكالي") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = onCreateNewShape,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("+ Create New Shape / + إنشاء شكل جديد")
+                }
                 if (errorMessage.isNotBlank()) {
                     Text(
                         errorMessage,
@@ -1148,7 +1216,7 @@ private fun SavedShapesDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 420.dp),
+                        .heightIn(max = 400.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                 items(templates, key = { it.id }) { template ->
@@ -1189,14 +1257,36 @@ private fun SavedShapesDialog(
                                         style = MaterialTheme.typography.titleSmall,
                                         fontWeight = FontWeight.SemiBold
                                     )
+                                    if (template.category.isNotBlank()) {
+                                        Text(
+                                            template.category,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color(0xFF1565C0)
+                                        )
+                                    }
                                     Text(
-                                        "Width: ${"%.2f".format(template.width)} m · Length: ${"%.2f".format(template.length)} m",
+                                        "Width: ${formatMeters(template.width)} m · Length: ${formatMeters(template.length)} m",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.DarkGray
                                     )
                                     if (template.tentHeight > 0f) {
                                         Text(
-                                            "Height: ${"%.2f".format(template.tentHeight)} m",
+                                            "Height: ${formatMeters(template.tentHeight)} m",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.Gray
+                                        )
+                                    } else {
+                                        val verts = resolveNormalizedVertices(template.shapeType, template.vertices)
+                                        val perim = if (template.shapeType == SHAPE_CIRCLE) {
+                                            (2.0 * PI * (template.width / 2f)).toFloat()
+                                        } else {
+                                            polygonPerimeterMeters(verts, template.width, template.length)
+                                        }
+                                        val area = polygonAreaSquareMeters(
+                                            verts, template.width, template.length, template.shapeType
+                                        )
+                                        Text(
+                                            "Perimeter: ${formatMeters(perim)} m · Area: ${formatMeters(area)} m²",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = Color.Gray
                                         )
@@ -1248,13 +1338,14 @@ private fun ShapePreviewCanvas(template: SavedShapeTemplate) {
             colorLong = template.color,
             shapeType = template.shapeType,
             rotationDeg = 0f,
-            isSelected = false
+            isSelected = false,
+            vertices = template.vertices
         )
     }
 }
 
 @Composable
-private fun NumberField(label: String, value: String, onChange: (String) -> Unit) {
+internal fun NumberField(label: String, value: String, onChange: (String) -> Unit) {
     OutlinedTextField(
         value = value,
         onValueChange = onChange,
