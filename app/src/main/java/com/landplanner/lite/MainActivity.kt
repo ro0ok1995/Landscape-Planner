@@ -183,11 +183,12 @@ private data class WorldBounds(
     val minX: Float,
     val maxX: Float,
     val minY: Float,
-    val maxY: Float
-) {
-    val centerX: Float get() = (minX + maxX) / 2f
-    val centerY: Float get() = (minY + maxY) / 2f
-}
+    val maxY: Float,
+    val topAnchorX: Float,
+    val bottomAnchorX: Float,
+    val leftAnchorY: Float,
+    val rightAnchorY: Float
+)
 
 private data class BoundaryClearances(
     val top: Float,
@@ -201,35 +202,76 @@ private data class BoundaryClearances(
 
 private fun computeWorldBounds(item: PlanItem): WorldBounds {
     val norm = normalizeAngle(item.rotation)
-    if (norm == 0f) {
-        return WorldBounds(
-            minX = item.x,
-            maxX = item.x + item.width,
-            minY = item.y,
-            maxY = item.y + item.height
-        )
-    }
     val cx = item.x + item.width / 2f
     val cy = item.y + item.height / 2f
     val rad = norm * PI / 180.0
     val cosA = cos(rad).toFloat()
     val sinA = sin(rad).toFloat()
     val localPoints = resolveNormalizedVertices(item.shapeType, item.vertices)
+
+    val worldPoints = ArrayList<Pair<Float, Float>>(localPoints.size)
     var minX = Float.POSITIVE_INFINITY
     var maxX = Float.NEGATIVE_INFINITY
     var minY = Float.POSITIVE_INFINITY
     var maxY = Float.NEGATIVE_INFINITY
+
     for ((nx, ny) in localPoints) {
         val lx = (nx - 0.5f) * item.width
         val ly = (ny - 0.5f) * item.height
-        val wx = cx + lx * cosA - ly * sinA
-        val wy = cy + lx * sinA + ly * cosA
+        val wx = if (norm == 0f) item.x + nx * item.width else cx + lx * cosA - ly * sinA
+        val wy = if (norm == 0f) item.y + ny * item.height else cy + lx * sinA + ly * cosA
+        worldPoints.add(wx to wy)
         if (wx < minX) minX = wx
         if (wx > maxX) maxX = wx
         if (wy < minY) minY = wy
         if (wy > maxY) maxY = wy
     }
-    return WorldBounds(minX = minX, maxX = maxX, minY = minY, maxY = maxY)
+
+    // Find the actual outermost edge midpoint (or extreme vertex when rotated/pointed) per side.
+    val eps = 1e-3f
+    var topSum = 0f
+    var topCount = 0
+    var bottomSum = 0f
+    var bottomCount = 0
+    var leftSum = 0f
+    var leftCount = 0
+    var rightSum = 0f
+    var rightCount = 0
+
+    for ((wx, wy) in worldPoints) {
+        if (wy <= minY + eps) {
+            topSum += wx
+            topCount++
+        }
+        if (wy >= maxY - eps) {
+            bottomSum += wx
+            bottomCount++
+        }
+        if (wx <= minX + eps) {
+            leftSum += wy
+            leftCount++
+        }
+        if (wx >= maxX - eps) {
+            rightSum += wy
+            rightCount++
+        }
+    }
+
+    val topAnchorX = if (topCount > 0) topSum / topCount else (minX + maxX) / 2f
+    val bottomAnchorX = if (bottomCount > 0) bottomSum / bottomCount else (minX + maxX) / 2f
+    val leftAnchorY = if (leftCount > 0) leftSum / leftCount else (minY + maxY) / 2f
+    val rightAnchorY = if (rightCount > 0) rightSum / rightCount else (minY + maxY) / 2f
+
+    return WorldBounds(
+        minX = minX,
+        maxX = maxX,
+        minY = minY,
+        maxY = maxY,
+        topAnchorX = topAnchorX,
+        bottomAnchorX = bottomAnchorX,
+        leftAnchorY = leftAnchorY,
+        rightAnchorY = rightAnchorY
+    )
 }
 
 private fun computeBoundaryClearances(
@@ -282,8 +324,10 @@ private fun DrawScope.drawBoundaryMeasurements(
         )
     }
 
-    val anchorX = (ox + bounds.centerX * scale).coerceIn(ox, plotRight)
-    val anchorY = (oy + bounds.centerY * scale).coerceIn(oy, plotBottom)
+    val topLineX = ox + bounds.topAnchorX * scale
+    val bottomLineX = ox + bounds.bottomAnchorX * scale
+    val leftLineY = oy + bounds.leftAnchorY * scale
+    val rightLineY = oy + bounds.rightAnchorY * scale
 
     val normalColor = Color(0xFFE65100)
     val overflowColor = Color(0xFFC62828)
@@ -327,17 +371,28 @@ private fun DrawScope.drawBoundaryMeasurements(
         )
     }
 
-    fun drawVerticalDimension(yStart: Float, yEnd: Float, distance: Float, isTopSide: Boolean) {
+    fun drawVerticalDimension(lineX: Float, yStart: Float, yEnd: Float, distance: Float, isTopSide: Boolean) {
         val isOverflow = distance < -0.001f
         val color = if (isOverflow) overflowColor else normalColor
-        val start = Offset(anchorX, yStart)
-        val end = Offset(anchorX, yEnd)
+        val start = Offset(lineX, yStart)
+        val end = Offset(lineX, yEnd)
+        // If anchor extends sideways beyond plot edge, draw a faint dashed reference line to the boundary corner.
+        if (lineX < ox || lineX > plotRight) {
+            val targetX = lineX.coerceIn(ox, plotRight)
+            drawLine(
+                color = color.copy(alpha = 0.45f),
+                start = Offset(targetX, yStart),
+                end = Offset(lineX, yStart),
+                strokeWidth = 1f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+            )
+        }
         drawLine(color = color, start = start, end = end, strokeWidth = 2f)
-        // Perpendicular endpoint ticks + tiny endpoint dots
-        drawLine(color, Offset(anchorX - tickHalf, yStart), Offset(anchorX + tickHalf, yStart), 2f)
-        drawLine(color, Offset(anchorX - tickHalf, yEnd), Offset(anchorX + tickHalf, yEnd), 2f)
-        drawCircle(color, radius = 2.5f, center = start)
-        drawCircle(color, radius = 2.5f, center = end)
+        // Perpendicular endpoint ticks + endpoint dots at both land boundary and actual outer edge.
+        drawLine(color, Offset(lineX - tickHalf, yStart), Offset(lineX + tickHalf, yStart), 2f)
+        drawLine(color, Offset(lineX - tickHalf, yEnd), Offset(lineX + tickHalf, yEnd), 2f)
+        drawCircle(color, radius = 2.8f, center = start)
+        drawCircle(color, radius = 2.8f, center = end)
         val span = abs(yEnd - yStart)
         val midY = (yStart + yEnd) / 2f
         val labelY = if (span < 30f) {
@@ -345,23 +400,34 @@ private fun DrawScope.drawBoundaryMeasurements(
         } else {
             midY
         }
-        drawDimensionLabel(formatClearanceLabel(distance), anchorX, labelY, color)
+        drawDimensionLabel(formatClearanceLabel(distance), lineX, labelY, color)
     }
 
-    fun drawHorizontalDimension(xStart: Float, xEnd: Float, distance: Float, isLeftSide: Boolean) {
+    fun drawHorizontalDimension(lineY: Float, xStart: Float, xEnd: Float, distance: Float, isLeftSide: Boolean) {
         val isOverflow = distance < -0.001f
         val color = if (isOverflow) overflowColor else normalColor
-        val start = Offset(xStart, anchorY)
-        val end = Offset(xEnd, anchorY)
+        val start = Offset(xStart, lineY)
+        val end = Offset(xEnd, lineY)
+        // If anchor extends vertically beyond plot edge, draw a faint dashed reference line to the boundary corner.
+        if (lineY < oy || lineY > plotBottom) {
+            val targetY = lineY.coerceIn(oy, plotBottom)
+            drawLine(
+                color = color.copy(alpha = 0.45f),
+                start = Offset(xStart, targetY),
+                end = Offset(xStart, lineY),
+                strokeWidth = 1f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+            )
+        }
         drawLine(color = color, start = start, end = end, strokeWidth = 2f)
-        // Perpendicular endpoint ticks + tiny endpoint dots
-        drawLine(color, Offset(xStart, anchorY - tickHalf), Offset(xStart, anchorY + tickHalf), 2f)
-        drawLine(color, Offset(xEnd, anchorY - tickHalf), Offset(xEnd, anchorY + tickHalf), 2f)
-        drawCircle(color, radius = 2.5f, center = start)
-        drawCircle(color, radius = 2.5f, center = end)
+        // Perpendicular endpoint ticks + endpoint dots at both land boundary and actual outer edge.
+        drawLine(color, Offset(xStart, lineY - tickHalf), Offset(xStart, lineY + tickHalf), 2f)
+        drawLine(color, Offset(xEnd, lineY - tickHalf), Offset(xEnd, lineY + tickHalf), 2f)
+        drawCircle(color, radius = 2.8f, center = start)
+        drawCircle(color, radius = 2.8f, center = end)
         val span = abs(xEnd - xStart)
         val midX = (xStart + xEnd) / 2f
-        val labelY = if (span < 58f) anchorY - 14f else anchorY
+        val labelY = if (span < 58f) lineY - 14f else lineY
         val labelX = if (span < 58f) {
             if (isLeftSide) min(xStart, xEnd) + 22f else maxOf(xStart, xEnd) - 22f
         } else {
@@ -370,10 +436,10 @@ private fun DrawScope.drawBoundaryMeasurements(
         drawDimensionLabel(formatClearanceLabel(distance), labelX, labelY, color)
     }
 
-    drawVerticalDimension(oy, boxTop, clearances.top, isTopSide = true)
-    drawVerticalDimension(boxBottom, plotBottom, clearances.bottom, isTopSide = false)
-    drawHorizontalDimension(ox, boxLeft, clearances.left, isLeftSide = true)
-    drawHorizontalDimension(boxRight, plotRight, clearances.right, isLeftSide = false)
+    drawVerticalDimension(topLineX, oy, boxTop, clearances.top, isTopSide = true)
+    drawVerticalDimension(bottomLineX, boxBottom, plotBottom, clearances.bottom, isTopSide = false)
+    drawHorizontalDimension(leftLineY, ox, boxLeft, clearances.left, isLeftSide = true)
+    drawHorizontalDimension(rightLineY, boxRight, plotRight, clearances.right, isLeftSide = false)
 }
 
 private fun pointInPolygon(px: Float, py: Float, polygon: List<Pair<Float, Float>>): Boolean {
