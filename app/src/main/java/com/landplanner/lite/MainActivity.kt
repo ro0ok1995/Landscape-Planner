@@ -25,6 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.withTransform
@@ -169,6 +170,207 @@ private fun clampPositionToLand(
     val clampedCx = if (minCx <= maxCx) cx.coerceIn(minCx, maxCx) else landW / 2f
     val clampedCy = if (minCy <= maxCy) cy.coerceIn(minCy, maxCy) else landH / 2f
     return (clampedCx - width / 2f) to (clampedCy - length / 2f)
+}
+
+private data class WorldBounds(
+    val minX: Float,
+    val maxX: Float,
+    val minY: Float,
+    val maxY: Float
+) {
+    val centerX: Float get() = (minX + maxX) / 2f
+    val centerY: Float get() = (minY + maxY) / 2f
+}
+
+private data class BoundaryClearances(
+    val top: Float,
+    val bottom: Float,
+    val left: Float,
+    val right: Float
+) {
+    val hasOverflow: Boolean
+        get() = top < -0.001f || bottom < -0.001f || left < -0.001f || right < -0.001f
+}
+
+private fun computeWorldBounds(item: PlanItem): WorldBounds {
+    val norm = normalizeAngle(item.rotation)
+    if (norm == 0f) {
+        return WorldBounds(
+            minX = item.x,
+            maxX = item.x + item.width,
+            minY = item.y,
+            maxY = item.y + item.height
+        )
+    }
+    val cx = item.x + item.width / 2f
+    val cy = item.y + item.height / 2f
+    val rad = norm * PI / 180.0
+    val cosA = cos(rad).toFloat()
+    val sinA = sin(rad).toFloat()
+    val localPoints = if (isBlueDome(item.shapeType)) {
+        BLUE_DOME_POLYGON
+    } else {
+        listOf(0f to 0f, 1f to 0f, 1f to 1f, 0f to 1f)
+    }
+    var minX = Float.POSITIVE_INFINITY
+    var maxX = Float.NEGATIVE_INFINITY
+    var minY = Float.POSITIVE_INFINITY
+    var maxY = Float.NEGATIVE_INFINITY
+    for ((nx, ny) in localPoints) {
+        val lx = (nx - 0.5f) * item.width
+        val ly = (ny - 0.5f) * item.height
+        val wx = cx + lx * cosA - ly * sinA
+        val wy = cy + lx * sinA + ly * cosA
+        if (wx < minX) minX = wx
+        if (wx > maxX) maxX = wx
+        if (wy < minY) minY = wy
+        if (wy > maxY) maxY = wy
+    }
+    return WorldBounds(minX = minX, maxX = maxX, minY = minY, maxY = maxY)
+}
+
+private fun computeBoundaryClearances(
+    bounds: WorldBounds,
+    landW: Float,
+    landH: Float
+): BoundaryClearances = BoundaryClearances(
+    top = bounds.minY,
+    bottom = landH - bounds.maxY,
+    left = bounds.minX,
+    right = landW - bounds.maxX
+)
+
+private fun formatClearanceLabel(distanceMeters: Float): String {
+    return if (distanceMeters < -0.001f) {
+        "Out ${formatMeters(abs(distanceMeters))} m"
+    } else {
+        "${formatMeters(distanceMeters.coerceAtLeast(0f))} m"
+    }
+}
+
+private fun DrawScope.drawBoundaryMeasurements(
+    item: PlanItem,
+    bounds: WorldBounds,
+    clearances: BoundaryClearances,
+    ox: Float,
+    oy: Float,
+    landW: Float,
+    landH: Float,
+    scale: Float,
+    textMeasurer: TextMeasurer
+) {
+    val plotRight = ox + landW * scale
+    val plotBottom = oy + landH * scale
+    val boxLeft = ox + bounds.minX * scale
+    val boxRight = ox + bounds.maxX * scale
+    val boxTop = oy + bounds.minY * scale
+    val boxBottom = oy + bounds.maxY * scale
+
+    // Show subtle dashed AABB outline when the selected object is rotated.
+    if (normalizeAngle(item.rotation) != 0f) {
+        drawRect(
+            color = Color(0x991565C0),
+            topLeft = Offset(boxLeft, boxTop),
+            size = Size(boxRight - boxLeft, boxBottom - boxTop),
+            style = Stroke(
+                width = 1.5f,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(8f, 6f), 0f)
+            )
+        )
+    }
+
+    val anchorX = (ox + bounds.centerX * scale).coerceIn(ox, plotRight)
+    val anchorY = (oy + bounds.centerY * scale).coerceIn(oy, plotBottom)
+
+    val normalColor = Color(0xFFE65100)
+    val overflowColor = Color(0xFFC62828)
+    val tickHalf = 5.5f
+
+    fun drawDimensionLabel(text: String, centerX: Float, centerY: Float, color: Color) {
+        val measured = textMeasurer.measure(
+            text = text,
+            style = TextStyle(
+                color = color,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            ),
+            maxLines = 1
+        )
+        val padX = 5f
+        val padY = 2f
+        val pillW = measured.size.width + padX * 2f
+        val pillH = measured.size.height + padY * 2f
+        val clampedCx = centerX.coerceIn(pillW / 2f + 2f, (size.width - pillW / 2f - 2f).coerceAtLeast(pillW / 2f + 2f))
+        val clampedCy = centerY.coerceIn(pillH / 2f + 2f, (size.height - pillH / 2f - 2f).coerceAtLeast(pillH / 2f + 2f))
+        val pillLeft = clampedCx - pillW / 2f
+        val pillTop = clampedCy - pillH / 2f
+        drawRoundRect(
+            color = Color.White.copy(alpha = 0.94f),
+            topLeft = Offset(pillLeft, pillTop),
+            size = Size(pillW, pillH),
+            cornerRadius = CornerRadius(5f, 5f)
+        )
+        drawRoundRect(
+            color = color.copy(alpha = 0.65f),
+            topLeft = Offset(pillLeft, pillTop),
+            size = Size(pillW, pillH),
+            cornerRadius = CornerRadius(5f, 5f),
+            style = Stroke(width = 1f)
+        )
+        drawText(
+            textLayoutResult = measured,
+            topLeft = Offset(clampedCx - measured.size.width / 2f, clampedCy - measured.size.height / 2f)
+        )
+    }
+
+    fun drawVerticalDimension(yStart: Float, yEnd: Float, distance: Float, isTopSide: Boolean) {
+        val isOverflow = distance < -0.001f
+        val color = if (isOverflow) overflowColor else normalColor
+        val start = Offset(anchorX, yStart)
+        val end = Offset(anchorX, yEnd)
+        drawLine(color = color, start = start, end = end, strokeWidth = 2f)
+        // Perpendicular endpoint ticks + tiny endpoint dots
+        drawLine(color, Offset(anchorX - tickHalf, yStart), Offset(anchorX + tickHalf, yStart), 2f)
+        drawLine(color, Offset(anchorX - tickHalf, yEnd), Offset(anchorX + tickHalf, yEnd), 2f)
+        drawCircle(color, radius = 2.5f, center = start)
+        drawCircle(color, radius = 2.5f, center = end)
+        val span = abs(yEnd - yStart)
+        val midY = (yStart + yEnd) / 2f
+        val labelY = if (span < 30f) {
+            if (isTopSide) min(yStart, yEnd) - 14f else maxOf(yStart, yEnd) + 14f
+        } else {
+            midY
+        }
+        drawDimensionLabel(formatClearanceLabel(distance), anchorX, labelY, color)
+    }
+
+    fun drawHorizontalDimension(xStart: Float, xEnd: Float, distance: Float, isLeftSide: Boolean) {
+        val isOverflow = distance < -0.001f
+        val color = if (isOverflow) overflowColor else normalColor
+        val start = Offset(xStart, anchorY)
+        val end = Offset(xEnd, anchorY)
+        drawLine(color = color, start = start, end = end, strokeWidth = 2f)
+        // Perpendicular endpoint ticks + tiny endpoint dots
+        drawLine(color, Offset(xStart, anchorY - tickHalf), Offset(xStart, anchorY + tickHalf), 2f)
+        drawLine(color, Offset(xEnd, anchorY - tickHalf), Offset(xEnd, anchorY + tickHalf), 2f)
+        drawCircle(color, radius = 2.5f, center = start)
+        drawCircle(color, radius = 2.5f, center = end)
+        val span = abs(xEnd - xStart)
+        val midX = (xStart + xEnd) / 2f
+        val labelY = if (span < 58f) anchorY - 14f else anchorY
+        val labelX = if (span < 58f) {
+            if (isLeftSide) min(xStart, xEnd) + 22f else maxOf(xStart, xEnd) - 22f
+        } else {
+            midX
+        }
+        drawDimensionLabel(formatClearanceLabel(distance), labelX, labelY, color)
+    }
+
+    drawVerticalDimension(oy, boxTop, clearances.top, isTopSide = true)
+    drawVerticalDimension(boxBottom, plotBottom, clearances.bottom, isTopSide = false)
+    drawHorizontalDimension(ox, boxLeft, clearances.left, isLeftSide = true)
+    drawHorizontalDimension(boxRight, plotRight, clearances.right, isLeftSide = false)
 }
 
 private fun pointInPolygon(px: Float, py: Float, polygon: List<Pair<Float, Float>>): Boolean {
@@ -620,6 +822,22 @@ private fun PlannerScreen() {
                         textMeasurer = textMeasurer
                     )
                 }
+                val selectedItem = items.firstOrNull { it.id == selectedId }
+                if (selectedItem != null && scale > 0f) {
+                    val worldBounds = computeWorldBounds(selectedItem)
+                    val clearances = computeBoundaryClearances(worldBounds, landW, landH)
+                    drawBoundaryMeasurements(
+                        item = selectedItem,
+                        bounds = worldBounds,
+                        clearances = clearances,
+                        ox = ox,
+                        oy = oy,
+                        landW = landW,
+                        landH = landH,
+                        scale = scale,
+                        textMeasurer = textMeasurer
+                    )
+                }
             }
         }
         Spacer(Modifier.height(8.dp))
@@ -641,6 +859,17 @@ private fun PlannerScreen() {
                         "الموقع: ${"%.2f".format(selected.x)}, ${"%.2f".format(selected.y)} م  |  الدوران: ${selected.rotation.toInt()}°",
                         style = MaterialTheme.typography.bodySmall,
                         color = Color.DarkGray
+                    )
+                    val selectedClearances = computeBoundaryClearances(computeWorldBounds(selected), landW, landH)
+                    val clearanceSummary = "Top: ${formatClearanceLabel(selectedClearances.top)} · " +
+                        "Bottom: ${formatClearanceLabel(selectedClearances.bottom)} · " +
+                        "Left: ${formatClearanceLabel(selectedClearances.left)} · " +
+                        "Right: ${formatClearanceLabel(selectedClearances.right)}"
+                    Text(
+                        clearanceSummary,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (selectedClearances.hasOverflow) Color(0xFFC62828) else Color(0xFFE65100),
+                        fontWeight = FontWeight.Medium
                     )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
